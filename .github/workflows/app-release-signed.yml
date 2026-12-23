@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-
+    if: github.repository == 'utkarshdalal/GameNative'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 

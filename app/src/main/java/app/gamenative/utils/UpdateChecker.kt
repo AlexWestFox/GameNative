@@ -28,6 +28,8 @@ object UpdateChecker {
         .build()
 
     suspend fun checkForUpdate(context: Context): UpdateInfo? = withContext(Dispatchers.IO) {
+        // AWF fork: official APKs are signed with another key and cannot install over this build.
+        if (BuildConfig.VERSION_NAME.contains("-awf")) return@withContext null
         try {
             // An XR build says so, and the server answers with the XR APK of the release.
             val xr = if (BuildConfig.XR_BUILD) "&xr=true" else ""

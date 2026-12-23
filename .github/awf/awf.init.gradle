@@ -1,0 +1,13 @@
+// AWF fork: build-time customizations.
+// Kept outside upstream files so daily merges from upstream GameNative do not conflict.
+// The package name stays app.gamenative on purpose: upstream hardcodes /data/data/app.gamenative
+// paths (gamepad shared memory, DXVK state cache), so a different package id would break them.
+gradle.beforeProject { p ->
+    p.plugins.withId('com.android.application') {
+        def android = p.extensions.getByName('android')
+        def build = System.getenv('AWF_BUILD_ID') ?: 'local'
+        android.defaultConfig.versionNameSuffix = "-awf.${build}"
+        // Build-type source sets win over main, so these strings override the launcher label.
+        android.sourceSets.getByName('release').res.srcDir(p.rootProject.file('.github/awf/res'))
+    }
+}

@@ -1,0 +1,153 @@
+name: AWF build (APK)
+
+# Builds the fork's APK (Legacy flavour, the same one the official release ships)
+# and publishes it as a GitHub release, so it can be downloaded straight to the phone.
+
+on:
+  push:
+    branches: [ master ]
+    paths-ignore:
+      - '**.md'
+      - 'keyvalues/**'
+      - 'media/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.repository != 'utkarshdalal/GameNative'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    concurrency:
+      group: awf-build
+      cancel-in-progress: true
+
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          df -h /
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile.ci
+          sudo chmod 600 /mnt/swapfile.ci
+          sudo mkswap /mnt/swapfile.ci
+          sudo swapon /mnt/swapfile.ci
+          free -m
+
+      # On push builds the pushed commit; when called after a sync, the freshly merged master.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'master' }}
+
+      - name: Check out leveldb + snappy submodules
+        run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # The same key signs every build, so each new APK installs over the previous one
+      # and keeps your games, containers and Steam login.
+      - name: Signing key
+        env:
+          AWF_KEYSTORE_PASSWORD: ${{ secrets.AWF_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$AWF_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Secret AWF_KEYSTORE_PASSWORD is missing: Settings > Secrets and variables > Actions > New repository secret"
+            exit 1
+          fi
+          mkdir -p ~/.android
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in .github/awf/signing.keystore.enc -out ~/.android/debug.keystore \
+            -pass env:AWF_KEYSTORE_PASSWORD
+          keytool -list -keystore ~/.android/debug.keystore -storepass android > /dev/null
+
+      # Analytics and store-art keys belong to the upstream project; the fork builds without them.
+      - name: Placeholder credentials
+        run: |
+          cat <<EOF > local.properties
+          POSTHOG_API_KEY=dummy
+          POSTHOG_HOST=https://us.i.posthog.com
+          EOF
+
+      - name: Build id
+        run: echo "AWF_BUILD_ID=$(date -u +%y%m%d.%H%M)" >> "$GITHUB_ENV"
+
+      # Built as a bundle, like the official release: the ubuntufs dynamic feature
+      # only ends up inside the APK when bundletool makes a universal APK from it.
+      - name: Build bundle
+        run: |
+          ./gradlew --init-script .github/awf/awf.init.gradle \
+            -Pkotlin.daemon.jvmargs=-Xmx4g \
+            :app:bundleLegacyRelease
+          ./gradlew --stop
+
+      - name: Universal APK
+        run: |
+          BUNDLETOOL=$(ls tools/bundletool-all-*.jar | sort -V | tail -n 1)
+          java -Xmx3g -jar "$BUNDLETOOL" build-apks \
+            --bundle=app/build/outputs/bundle/legacyRelease/app-legacy-release.aab \
+            --output=app.apks --mode=universal \
+            --ks="$HOME/.android/debug.keystore" --ks-pass=pass:android \
+            --ks-key-alias=androiddebugkey --key-pass=pass:android
+          unzip -p app.apks universal.apk > universal.apk
+          rm app.apks
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)/apksigner" verify --print-certs universal.apk | head -n 3
+
+      - name: Collect APK
+        id: apk
+        run: |
+          APK=universal.apk
+          BASE=$(grep -m1 -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          VERSION="${BASE}-awf.${AWF_BUILD_ID}"
+          cp "$APK" "gamenative-awf-${VERSION}.apk"
+          sha256sum "gamenative-awf-${VERSION}.apk" | tee "gamenative-awf-${VERSION}.apk.sha256"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "file=gamenative-awf-${VERSION}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gamenative-awf-${{ steps.apk.outputs.version }}
+          path: gamenative-awf-${{ steps.apk.outputs.version }}.apk*
+
+      # Every build becomes a release; the newest is always at .../releases/latest
+      # and the five before it stay for rolling back.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.apk.outputs.version }}
+          FILE: ${{ steps.apk.outputs.file }}
+        run: |
+          UPSTREAM=$(git log -1 --no-merges --invert-grep --grep='^AWF' --format='%h (%ad) %s' --date=short)
+          cat > notes.md <<EOF
+          Сборка GameNative для Redmi Note 12 4G (Snapdragon 685 / Adreno 610).
+
+          - Версия: \`${VERSION}\`
+          - Коммит форка: \`$(git rev-parse --short HEAD)\`
+          - Последнее изменение из оригинала: ${UPSTREAM}
+
+          Установка: скачайте APK ниже на телефон и откройте его. Новая сборка ставится поверх старой, данные сохраняются.
+          EOF
+          gh release create "awf-${AWF_BUILD_ID}" "$FILE" "$FILE.sha256" \
+            --target "$(git rev-parse HEAD)" \
+            --title "GameNative AWF ${VERSION}" \
+            --notes-file notes.md \
+            --latest
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("awf-"))] | sort_by(.createdAt) | reverse | .[6:] | .[].tagName' \
+          | while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
