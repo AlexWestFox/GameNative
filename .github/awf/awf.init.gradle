@@ -10,4 +10,17 @@ gradle.beforeProject { p ->
         // Build-type source sets win over main, so these strings override the launcher label.
         android.sourceSets.getByName('release').res.srcDir(p.rootProject.file('.github/awf/res'))
     }
+    // Upstream sometimes uses an experimental Compose API without @OptIn, which stops the
+    // release compile. Opting in for the whole build keeps the fork building without
+    // touching upstream sources (and without merge conflicts once upstream fixes it).
+    p.tasks.configureEach { t ->
+        if (t.class.name.startsWith('org.jetbrains.kotlin.gradle.tasks.KotlinCompile')) {
+            t.compilerOptions.optIn.addAll([
+                'androidx.compose.foundation.ExperimentalFoundationApi',
+                'androidx.compose.foundation.layout.ExperimentalLayoutApi',
+                'androidx.compose.material3.ExperimentalMaterial3Api',
+                'androidx.compose.ui.ExperimentalComposeUiApi',
+            ])
+        }
+    }
 }
